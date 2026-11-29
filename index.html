@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Analyse Step</title>
+<style>
+body{margin:0;background:#101418;color:#eef;font:16px system-ui,sans-serif}
+main{max-width:900px;margin:auto;padding:12px 16px}
+#scene{position:relative;background:#000;min-height:200px;touch-action:none}
+video,canvas{width:100%;display:block}canvas{position:absolute;inset:0;height:100%}
+button,select,input{font:inherit;padding:10px;border-radius:8px;border:1px solid #567;background:#223;color:#eef;margin:4px 4px 4px 0}
+button:disabled{opacity:.4}label{display:block;margin:6px 0}
+#msg{min-height:3em}#bpm{font-size:2em;font-weight:700}
+td,th{border:1px solid #567;padding:6px;text-align:center}table{border-collapse:collapse}
+</style></head><body><main>
+<div id="scene"><video id="video" playsinline muted></video><canvas id="cv"></canvas></div>
+<p id="msg">Fixez le téléphone (trépied), pieds et steps bien visibles, puis ouvrez la caméra.</p>
+<button id="open">1. Ouvrir la caméra</button>
+<button id="undo" disabled>Effacer le dernier step</button>
+<button id="confirm" disabled>2. Confirmer les steps</button>
+<div><button id="tempo" disabled>3. Reconnaître le tempo</button> <span id="bpm">--</span> BPM</div>
+<label>Pas travaillé <select id="move">
+<option value="1">Basic (4 appuis sur 4 temps)</option>
+<option value="1">V-step (4 appuis sur 4 temps)</option>
+<option value="0.75">Montée de genou (3 appuis sur 4 temps)</option></select></label>
+<label>Durée <select id="dur"><option value="30">30 s</option><option value="60" selected>1 min</option><option value="120">2 min</option></select></label>
+<label>Tolérance <select id="tol"><option value="0.08">Stricte ±80 ms</option><option value="0.12" selected>Normale ±120 ms</option><option value="0.16">Souple ±160 ms</option></select></label>
+<label>Réglage du décalage son/image : <b id="offv">0</b> ms<br><input id="off" type="range" min="-300" max="300" step="10" value="0"></label>
+<button id="start" disabled>4. Lancer l'analyse</button>
+<div id="result"></div>
+</main>
+<script id="core">
+// Estime période et dernier battement à partir de l'enveloppe des attaques (un point tous les "hop" secondes)
+function estimateTempo(env, hop){
+  const n=env.length, mean=env.reduce((a,b)=>a+b,0)/n, x=env.map(v=>v-mean);
+  const ac=l=>{let s=0;for(let i=l;i<n;i++)s+=x[i]*x[i-l];return s/(n-l)};
+  const lo=Math.floor(60/180/hop), hi=Math.ceil(60/90/hop), zero=ac(0);
+  let best=lo, bv=-Infinity;
+  for(let l=lo;l<=hi;l++){const v=ac(l)+0.5*ac(2*l);if(v>bv){bv=v;best=l}}
+  if(!(zero>0))return null;
+  const at=i=>{const a=Math.floor(i);if(a<0||a+1>=n)return 0;return env[a]+(env[a+1]-env[a])*(i-a)};
+  let res={score:-1};
+  for(let p=best*0.98;p<=best*1.02;p+=best*0.001){
+    for(let ph=0;ph<p;ph+=0.5){
+      let s=0,c=0;for(let i=n-1-ph;i>=0;i-=p){s+=at(i);c++}
+      if(s/c>res.score)res={score:s/c,p,ph};
+    }
+  }
+  return {period:res.p*hop, bpm:60/(res.p*hop), sinceBeat:res.ph*hop, confidence:ac(best)/zero};
+}
+// Chaque battement ne valide qu'un appui. Les appuis oubliés ou en trop font baisser le score.
+function scoreTaps(taps, beats, ratio, tol){
+  const used=new Set(); let ok=0, sum=0;
+  for(const t of taps){
+    let k=-1,d=Infinity;
+    beats.forEach((b,i)=>{if(!used.has(i)&&Math.abs(t-b)<d){d=Math.abs(t-b);k=i}});
+    if(d<=tol){used.add(k);ok++;sum+=t-beats[k]}
+  }
+  const expected=Math.round(beats.length*ratio), den=Math.max(expected,taps.length);
+  return {ok, expected, detected:taps.length, score:den?Math.round(100*Math.min(ok,expected)/den):0, bias:ok?sum/ok:0};
+}
+// Appui = un pied qui descend puis s'immobilise. y vers le bas, h = taille de la personne.
+function footStep(f, t, x, y, h){
+  if(f.t===undefined||t-f.t>0.3){Object.assign(f,{t,x,y,armed:false,last:f.last??-9});return false}
+  const dt=t-f.t; if(dt<=0)return false;
+  const vy=(y-f.y)/h/dt, v=Math.hypot(x-f.x,y-f.y)/h/dt;
+  Object.assign(f,{t,x,y});
+  if(vy>0.25)f.armed=true;
+  if(f.armed&&vy<0.08&&v<0.35&&t-f.last>0.25){f.armed=false;f.last=t;return true}
+  return false;
+}
+</script>
+<script type="module">
+const $=id=>document.getElementById(id), video=$('video'), cv=$('cv'), g=cv.getContext('2d');
+const VER='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+let steps=[], drag=null, locked=false, landmarker=null, audio=null, env=[], hop=0, clock=Infinity;
+let est=null, lastBeat=null, run=null, tracks=[], nextId=1, poses=[], lastFrame=-1;
+const now=()=>performance.now()/1000, say=t=>$('msg').textContent=t;
+
+$('open').onclick=async()=>{
+  try{
+    video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280},frameRate:{ideal:60}}});
+    await video.play(); cv.width=video.videoWidth; cv.height=video.videoHeight;
+    $('open').disabled=true; requestAnimationFrame(loop);
+    say('Avec le doigt, tracez un cadre autour de chaque step (dessus compris).');
+  }catch(e){say('Caméra indisponible : '+e.message+' (la page doit être ouverte en https).')}
+};
+const pos=e=>{const r=cv.getBoundingClientRect();return [(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height]};
+cv.onpointerdown=e=>{if(locked||!video.srcObject)return;cv.setPointerCapture(e.pointerId);const p=pos(e);drag={a:p,b:p}};
+cv.onpointermove=e=>{if(drag)drag.b=pos(e)};
+cv.onpointercancel=()=>drag=null;
+cv.onpointerup=()=>{
+  if(!drag)return;const {a,b}=drag;drag=null;
+  const r={x0:Math.min(a[0],b[0]),y0:Math.min(a[1],b[1]),x1:Math.max(a[0],b[0]),y1:Math.max(a[1],b[1])};
+  if(r.x1-r.x0<0.03||r.y1-r.y0<0.02)return;
+  steps.push(r);steps.sort((p,q)=>p.x0+p.x1-q.x0-q.x1);$('undo').disabled=$('confirm').disabled=false;
+  say(steps.length+' step(s) encadré(s), numérotés de gauche à droite.');
+};
+$('undo').onclick=()=>{steps.pop();$('undo').disabled=$('confirm').disabled=!steps.length};
+$('confirm').onclick=async()=>{
+  if(!window.confirm(steps.length+' step(s) visible(s) à l\'écran. Est-ce correct ?'))return;
+  locked=true;$('undo').disabled=$('confirm').disabled=true;say('Chargement de la détection des personnes…');
+  try{
+    const {PoseLandmarker,FilesetResolver}=await import(VER+'/vision_bundle.mjs');
+    const files=await FilesetResolver.forVisionTasks(VER+'/wasm');
+    landmarker=await PoseLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',delegate:'GPU'},runningMode:'VIDEO',numPoses:5});
+    $('tempo').disabled=false;say('Détection prête. Lancez la musique, puis « Reconnaître le tempo ».');
+  }catch(e){locked=false;$('confirm').disabled=$('undo').disabled=false;say('Chargement impossible (vérifiez la connexion) : '+e.message)}
+};
+
+$('tempo').onclick=async()=>{
+  if(audio){env=[];est=null;lastBeat=null;$('bpm').textContent='--';$('start').disabled=true;return}
+  try{
+    const mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    audio=new AudioContext();
+    const code=`class E extends AudioWorkletProcessor{constructor(){super();this.s=0;this.n=0}
+      process(i){const c=i[0][0];if(c){for(const v of c){this.s+=v*v;this.n++}
+      if(this.n>=512){this.port.postMessage({t:currentTime,e:this.s/this.n,n:this.n});this.s=0;this.n=0}}return true}}
+      registerProcessor('energie',E)`;
+    await audio.audioWorklet.addModule(URL.createObjectURL(new Blob([code],{type:'text/javascript'})));
+    const low=new BiquadFilterNode(audio,{type:'lowpass',frequency:180}), node=new AudioWorkletNode(audio,'energie');
+    audio.createMediaStreamSource(mic).connect(low).connect(node);node.connect(audio.destination);
+    let prev=0;
+    node.port.onmessage=({data})=>{
+      hop=data.n/audio.sampleRate;clock=Math.min(clock+0.00001,now()-data.t);
+      const e=Math.log(1e-7+data.e);env.push({t:data.t+clock,v:prev?Math.max(0,e-prev):0});prev=e;
+      if(env.length>10/hop)env.shift();
+    };
+    await audio.resume();setInterval(updateTempo,500);say('Écoute en cours (environ 8 secondes)…');
+  }catch(e){say('Micro indisponible : '+e.message)}
+};
+function updateTempo(){
+  if(!hop||env.length<7/hop)return;
+  const r=estimateTempo(env.map(p=>p.v),hop);
+  if(r&&r.confidence>0.1){
+    est={...r,anchor:env.at(-1).t-r.sinceBeat};$('bpm').textContent=r.bpm.toFixed(0);
+    if(lastBeat===null)lastBeat=est.anchor;
+    if(!run){$('start').disabled=false;say('Tempo détecté. Vous pouvez lancer l\'analyse.')}
+  }
+}
+// Avance la grille des battements en la recalant doucement sur la dernière estimation
+function advanceBeats(){
+  if(!est||lastBeat===null)return;
+  while(lastBeat+est.period<=now()){
+    let b=lastBeat+est.period;const k=Math.round((b-est.anchor)/est.period);
+    b+=0.3*(est.anchor+k*est.period-b);lastBeat=b;
+    if(run&&b>=run.begin&&b<=run.end)run.beats.push(b);
+  }
+}
+$('off').oninput=()=>{$('offv').textContent=$('off').value;if(run===null&&window.lastRun)show(window.lastRun)};
+$('start').onclick=()=>{
+  run={begin:now()+3,end:now()+3+ +$('dur').value,beats:[],people:new Map()};
+  window.lastRun=null;$('start').disabled=$('tempo').disabled=true;$('result').textContent='';
+};
+function finish(){
+  const r=run;run=null;window.lastRun=r;$('start').disabled=$('tempo').disabled=false;
+  say('Analyse terminée.');show(r);
+}
+function show(r){
+  const off=$('off').value/1000, tol=+$('tol').value, ratio=+$('move').value;
+  let rows='';
+  for(const [id,p] of r.people){
+    if(p.seen<0.7*p.frames||!p.frames||p.last-p.first<0.7*(r.end-r.begin))continue;
+    const s=scoreTaps(p.taps.map(a=>a.t-off),r.beats,ratio,tol);
+    const sur=steps.map((_,i)=>p.taps.filter(a=>a.step===i+1).length).map((c,i)=>c?`n°${i+1} : ${c}`:'').filter(Boolean).join(', ')||'0';
+    rows+=`<tr><td>P${id}</td><td><b>${s.score} %</b></td><td>${s.ok} / ${s.expected}</td><td>${s.detected}</td><td>${sur}</td><td>${p.taps.filter(a=>!a.step).length}</td><td>${s.ok?Math.round(s.bias*1000)+' ms':'-'}</td></tr>`;
+  }
+  $('result').innerHTML=rows?`<table><tr><th>Personne</th><th>Score</th><th>Sur le temps / attendus</th><th>Appuis détectés</th><th>Sur step</th><th>Au sol</th><th>Écart moyen</th></tr>${rows}</table>`:'Aucune personne suivie assez longtemps pour être notée.';
+}
+function analyse(t){
+  const res=landmarker.detectForVideo(video,t*1000);poses=[];
+  const free=new Set(tracks.filter(k=>t-k.t<1));
+  for(const lm of res.landmarks){
+    const hx=(lm[23].x+lm[24].x)/2, hy=(lm[23].y+lm[24].y)/2;
+    const h=Math.max(0.15,Math.max(lm[27].y,lm[28].y)-lm[0].y);
+    let k=null,d=0.15;for(const c of free){const q=Math.hypot(c.x-hx,c.y-hy);if(q<d){d=q;k=c}}
+    if(k)free.delete(k);else{k={id:nextId++,feet:[{},{}]};tracks.push(k)}
+    Object.assign(k,{x:hx,y:hy,t});poses.push({id:k.id,hx,hy,lm});
+    let p=null;
+    if(run&&t>=run.begin&&t<=run.end){
+      p=run.people.get(k.id);if(!p){p={taps:[],seen:0,frames:0,first:t,last:t};run.people.set(k.id,p)}
+      p.last=t;
+    }
+    [[27,29,31],[28,30,32]].forEach((ids,s)=>{
+      if(p)p.frames++;
+      if(ids.some(i=>lm[i].visibility<0.5))return;
+      if(p)p.seen++;
+      const x=(lm[ids[1]].x+lm[ids[2]].x)/2, y=Math.max(lm[ids[1]].y,lm[ids[2]].y);
+      const hit=footStep(k.feet[s],t,x*cv.width/cv.height,y,h);
+      if(hit&&p){const i=steps.findIndex(r=>x>=r.x0&&x<=r.x1&&y>=r.y0&&y<=r.y1);p.taps.push({t,step:i+1})}
+    });
+  }
+}
+function loop(){
+  const t=now();
+  if(landmarker&&video.currentTime!==lastFrame){lastFrame=video.currentTime;analyse(t)}
+  advanceBeats();
+  const W=cv.width,H=cv.height;g.clearRect(0,0,W,H);g.lineWidth=4;g.font='bold 32px system-ui';
+  [...steps,...(drag?[{x0:drag.a[0],y0:drag.a[1],x1:drag.b[0],y1:drag.b[1]}]:[])].forEach((r,i)=>{
+    g.strokeStyle=g.fillStyle='#3df';g.strokeRect(r.x0*W,r.y0*H,(r.x1-r.x0)*W,(r.y1-r.y0)*H);
+    if(i<steps.length)g.fillText('step n°'+(i+1),r.x0*W+4,r.y0*H-8);
+  });
+  g.fillStyle='#fd3';
+  for(const p of poses){g.fillText('P'+p.id,p.hx*W,p.hy*H);for(const i of [29,30,31,32])g.fillRect(p.lm[i].x*W-4,p.lm[i].y*H-4,8,8)}
+  if(lastBeat!==null&&t-lastBeat<0.1){g.beginPath();g.arc(40,40,20,0,7);g.fill()}
+  if(run){
+    if(t<run.begin)say('Départ dans '+Math.ceil(run.begin-t)+' s');
+    else say('Analyse en cours : '+Math.max(0,Math.ceil(run.end-t))+' s');
+    if(t>run.end+0.5)finish();
+  }
+  requestAnimationFrame(loop);
+}
+</script></body></html>
